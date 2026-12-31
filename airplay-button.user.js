@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AirPlay Button
 // @description  Adds an AirPlay button to videos on web pages, including embedded players.
-// @version      1.1
+// @version      1.3
 // @namespace    https://github.com/kristjanspan-cell/airplay-button
 // @updateURL    https://raw.githubusercontent.com/kristjanspan-cell/airplay-button/main/airplay-button.user.js
 // @downloadURL  https://raw.githubusercontent.com/kristjanspan-cell/airplay-button/main/airplay-button.user.js
@@ -15,8 +15,25 @@
   'use strict';
   if (window.__airplayButton) return;
   window.__airplayButton = true;
+
+  // Detect when the video lives in an iframe served from a different website.
+  // The script must be allowed to run there, and the player can be opened in
+  // its own tab as a reliable fallback.
+  const isCrossOriginFrame = (() => {
+    try {
+      return window.top !== window.self && window.top.location.origin !== window.location.origin;
+    } catch (err) {
+      return window.top !== window.self;
+    }
+  })();
+
+  console.info(`[AirPlay Button] v1.3 loaded in ${isCrossOriginFrame ? 'a cross-origin iframe' : (window.top === window.self ? 'the top frame' : 'a same-origin iframe')}`);
+
   // Only Safari can hand a video to an Apple TV.
-  if (!('webkitShowPlaybackTargetPicker' in HTMLVideoElement.prototype)) return;
+  if (!('webkitShowPlaybackTargetPicker' in HTMLVideoElement.prototype)) {
+    console.info('[AirPlay Button] AirPlay API unavailable in this context; aborting.');
+    return;
+  }
 
   const MIN_WIDTH = 200;
   const MIN_HEIGHT = 110;
@@ -29,24 +46,27 @@
   let ui = null;
   let hideTimer = 0;
 
-  // A blob: address means the page feeds the video in pieces from memory.
-  // The Apple TV cannot fetch that, unless the player also lists a normal address.
+  // Most players (YouTube, Twitch, Vimeo, ...) feed the video through Media
+  // Source Extensions, so the address is a blob:. Safari can still hand those
+  // over to an Apple TV once x-webkit-airplay="allow" is set, so do not block
+  // them. Only a live MediaStream (webcam, screen share) has no address the
+  // TV could ever fetch.
   const canHandOver = (video) => {
     if (video.srcObject) return false;
-    const src = video.currentSrc || video.src;
-    if (!src.startsWith('blob:')) return true;
-    return [...video.querySelectorAll('source')].some((s) => /^https?:/.test(s.src));
+    return !!(video.currentSrc || video.src);
   };
 
   const allowAirPlay = (video) => {
     if (video.getAttribute('x-webkit-airplay') !== 'allow') video.setAttribute('x-webkit-airplay', 'allow');
     if (video.disableRemotePlayback) video.disableRemotePlayback = false;
+    if (video.webkitWirelessVideoPlaybackDisabled) video.webkitWirelessVideoPlaybackDisabled = false;
   };
 
   const buildUi = () => {
     const host = document.createElement('airplay-button');
     const root = host.attachShadow({ mode: 'open' });
     const button = document.createElement('button');
+    const openBtn = document.createElement('button');
     const note = document.createElement('div');
     Object.assign(host.style, {
       all: 'initial', position: 'fixed', zIndex: '2147483647', display: 'none', pointerEvents: 'none',
@@ -56,33 +76,52 @@
       border: '1px solid rgba(255,255,255,.45)', borderRadius: '8px', padding: '8px 12px',
       cursor: 'pointer', pointerEvents: 'auto',
     });
+    Object.assign(openBtn.style, {
+      font: '600 12px -apple-system, sans-serif', color: '#9ecbff', background: 'rgba(0,0,0,.6)',
+      border: '1px solid rgba(255,255,255,.3)', borderRadius: '8px', padding: '6px 10px',
+      cursor: 'pointer', pointerEvents: 'auto', marginTop: '6px', display: 'none',
+    });
     Object.assign(note.style, {
       font: '13px/1.4 -apple-system, sans-serif', color: '#fff', background: 'rgba(0,0,0,.85)',
       borderRadius: '8px', padding: '8px 12px', marginTop: '6px', maxWidth: '280px', display: 'none',
     });
     button.type = 'button';
+    openBtn.type = 'button';
+    openBtn.textContent = 'Open player in new tab ↗';
     note.setAttribute('role', 'status');
     // Keep the player underneath from also reacting (pausing, opening an advert).
-    for (const type of ['pointerdown', 'pointerup', 'mousedown', 'mouseup', 'touchstart', 'touchend', 'dblclick']) {
-      button.addEventListener(type, (e) => e.stopPropagation());
+    for (const el of [button, openBtn]) {
+      for (const type of ['pointerdown', 'pointerup', 'mousedown', 'mouseup', 'touchstart', 'touchend', 'dblclick']) {
+        el.addEventListener(type, (e) => e.stopPropagation());
+      }
     }
     button.addEventListener('click', (e) => {
       e.preventDefault();
       e.stopPropagation();
       if (!current) return;
-      if (!canHandOver(current)) {
-        say('This player can’t send its video to the Apple TV. Use Screen Mirroring for this one.');
+      allowAirPlay(current);
+      if (current.srcObject) {
+        say('This video is a live camera or screen share. Use Screen Mirroring for this one.');
         return;
       }
-      allowAirPlay(current);
+      if (!current.currentSrc && !current.src) {
+        say('Start the video first, then try again.');
+        return;
+      }
       try {
         current.webkitShowPlaybackTargetPicker();
+        if (isCrossOriginFrame) say('If the AirPlay list doesn’t open, tap “Open player in new tab”.');
       } catch (err) {
         say('Safari could not open the AirPlay list. Start the video, then try again.');
       }
     });
-    root.append(button, note);
-    return { host, button, note };
+    openBtn.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      window.open(window.location.href, '_blank');
+    });
+    root.append(button, openBtn, note);
+    return { host, button, openBtn, note };
   };
 
   const say = (text) => {
@@ -107,6 +146,7 @@
     ui.host.style.top = `${Math.max(r.top, 0) + 12}px`;
     ui.button.textContent = current.webkitCurrentPlaybackTargetIsWireless ? 'On Apple TV' : 'AirPlay';
     ui.button.style.opacity = canHandOver(current) ? '1' : '.6';
+    ui.openBtn.style.display = isCrossOriginFrame ? 'block' : 'none';
   };
 
   const hide = () => {
@@ -136,6 +176,11 @@
     known.add(video);
     allowAirPlay(video);
     for (const type of ['play', 'playing', 'loadedmetadata']) video.addEventListener(type, () => pick(video));
+    // Players can swap sources (ads, quality changes) and reset the flag.
+    video.addEventListener('loadstart', () => {
+      allowAirPlay(video);
+      if (current === video) place();
+    });
     video.addEventListener('webkitcurrentplaybacktargetiswirelesschanged', () => pick(video));
     if (!current || !isUsable(current)) pick(video);
   };

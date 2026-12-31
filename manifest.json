@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "AirPlay Button",
-  "version": "1.1",
+  "version": "1.3",
   "description": "Adds an AirPlay button to videos on web pages, including embedded players.",
   "content_scripts": [
     {
